@@ -63,6 +63,12 @@ float nixArm(vec2 p, int idx) {
 #define COLOR_LIGHT vec3(0.494, 0.729, 0.894)
 #define COLOR_DARK  vec3(0.322, 0.467, 0.765)
 
+// Corner detection threshold (triangle-wave units).
+// Controls how close both axes must be to a wall simultaneously.
+#define CORNER_EPSILON 0.03
+// Duration of glossy effect after corner hit (seconds)
+#define GLOSSY_DURATION 30.0
+
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     vec2 uv = fragCoord / iResolution.xy;
     float aspect = iResolution.x / iResolution.y;
@@ -83,9 +89,15 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
     // Start in center, fly off in a pseudo-random direction.
     // Triangle wave = 0.5 (center) at t = 0.5 (rising) or t = 1.5 (falling).
-    // Pick one per axis based on resolution hash → 4 possible directions.
+    // RANDOM_SEED (injected by lock.sh) provides per-session randomness.
+    // Falls back to resolution-based hash when not defined.
+#ifdef RANDOM_SEED
+    float dirX = step(0.5, fract(RANDOM_SEED * 7.919 + iResolution.x * 0.00173));
+    float dirY = step(0.5, fract(RANDOM_SEED * 13.337 + iResolution.y * 0.00319));
+#else
     float dirX = step(0.5, fract(iResolution.x * 0.00173 + iResolution.y * 0.00791));
     float dirY = step(0.5, fract(iResolution.x * 0.00537 + iResolution.y * 0.00319));
+#endif
     float seedX = 0.5 + dirX; // 0.5 (rising = right) or 1.5 (falling = left)
     float seedY = 0.5 + dirY; // 0.5 (rising = up)    or 1.5 (falling = down)
 
@@ -100,6 +112,78 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     // Subtract seed so shift starts at 0.
     float shift = floor(tX) - floor(seedX) + floor(tY) - floor(seedY);
 
+    // ============================================================
+    // Corner-hit detection (stateless)
+    // ============================================================
+    // Bounces occur at integer values of tX/tY. A corner hit is when
+    // both axes hit a wall simultaneously. We search backwards through
+    // recent bounces (within GLOSSY_DURATION) to find the most recent
+    // corner hit.
+
+    float cornerAge = 999.0;
+
+    // How many bounces to check per axis (covers GLOSSY_DURATION window)
+    // X-bounces per second: speed.x / rangeX, so in 30s: ~30 * speed.x / rangeX
+    // With typical values this is ~5-8 bounces, cap at 12 for safety.
+    float floorTX = floor(tX);
+    float floorTY = floor(tY);
+
+    // Check recent X-bounces: at each, was Y near a wall?
+    for (int k = 0; k < 12; k++) {
+        float intX = floorTX - float(k);
+        float age = (tX - intX) * rangeX / speed.x;
+        if (age > GLOSSY_DURATION) break;
+        float iTimeAtX = (intX - seedX) * rangeX / speed.x;
+        if (iTimeAtX < 0.0) break;
+        float tYatX = iTimeAtX * speed.y / rangeY + seedY;
+        float pyAtX = abs(mod(tYatX, 2.0) - 1.0);
+        if (min(pyAtX, 1.0 - pyAtX) < CORNER_EPSILON) {
+            cornerAge = min(cornerAge, age);
+            break; // most recent match found
+        }
+    }
+
+    // Check recent Y-bounces: at each, was X near a wall?
+    for (int k = 0; k < 12; k++) {
+        float intY = floorTY - float(k);
+        float age = (tY - intY) * rangeY / speed.y;
+        if (age > GLOSSY_DURATION) break;
+        float iTimeAtY = (intY - seedY) * rangeY / speed.y;
+        if (iTimeAtY < 0.0) break;
+        float tXatY = iTimeAtY * speed.x / rangeX + seedX;
+        float pxAtY = abs(mod(tXatY, 2.0) - 1.0);
+        if (min(pxAtY, 1.0 - pxAtY) < CORNER_EPSILON) {
+            cornerAge = min(cornerAge, age);
+            break;
+        }
+    }
+
+    // Fade: 1s fade-in, then slowly fades out over GLOSSY_DURATION
+    float cornerFade = clamp(1.0 - cornerAge / GLOSSY_DURATION, 0.0, 1.0);
+    float fadeInRamp = smoothstep(0.0, 1.0, cornerAge); // 0→1 over first second
+    // Slow pulse on glow intensity (~3s period, oscillates between 0.5 and 1.0)
+    float pulse = 0.75 + 0.25 * sin(cornerAge * 2.1);
+    float easedFade = smoothstep(0.0, 1.0, cornerFade) * fadeInRamp * pulse;
+    // Periodic sweep within the glossy window (8s cycle, same as GLOSSY_ALWAYS)
+    float sweepCycle = mod(cornerAge, 8.0);
+    float sweepFadeIn = smoothstep(0.0, 1.0, sweepCycle);
+    float sweepFadeOut = 1.0 - smoothstep(1.1, 2.1, sweepCycle);
+    float sweepIntensity = easedFade * sweepFadeIn * sweepFadeOut;
+    float sweepPhase = clamp(sweepCycle / 1.5, 0.0, 1.0);
+
+#ifdef GLOSSY_ALWAYS
+    // Glow always on, sweep every 8 seconds (1.5s sweep, 6.5s pause)
+    // with 0.4s fade-in and 0.4s fade-out transitions
+    float cycle = mod(iTime, 8.0);
+    cornerFade = 1.0;
+    float glPulse = 0.75 + 0.25 * sin(iTime * 2.1);
+    float fadeIn = smoothstep(0.0, 1.0, cycle);
+    float fadeOut = 1.0 - smoothstep(1.1, 2.1, cycle);
+    easedFade = fadeIn * fadeOut * glPulse;
+    sweepIntensity = easedFade;
+    sweepPhase = clamp(cycle / 1.5, 0.0, 1.0);
+#endif
+
     // Transform pixel into logo SDF space
     vec2 p = (coords - logoCenter) / logoScale;
     float aa = 2.0 / iResolution.y / logoScale;
@@ -111,6 +195,8 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     // Even/odd test: fract(x / 2.0) < 0.25 means even (robust for integers)
 
     vec3 col = vec3(0.0);
+    float logoMask = 0.0;  // tracks if pixel is inside any arm
+    float minDist = 999.0; // closest SDF distance (for glow)
 
     // Back layer (dark arms)
     for (int i = 0; i < 6; i++) {
@@ -118,8 +204,10 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         bool even = fract(idx * 0.5) < 0.25;
         if (!even) continue;
         float d = nixArm(p, i);
+        minDist = min(minDist, d);
         float a = 1.0 - smoothstep(-aa, aa, d);
         col = mix(col, COLOR_DARK, a);
+        logoMask = max(logoMask, a);
     }
 
     // Front layer (light arms, drawn on top)
@@ -128,8 +216,36 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         bool even = fract(idx * 0.5) < 0.25;
         if (even) continue;
         float d = nixArm(p, i);
+        minDist = min(minDist, d);
         float a = 1.0 - smoothstep(-aa, aa, d);
         col = mix(col, COLOR_LIGHT, a);
+        logoMask = max(logoMask, a);
+    }
+
+    // ============================================================
+    // Glossy effect (active when easedFade > 0)
+    // ============================================================
+    if (easedFade > 0.001) {
+        // Outer glow: soft halo around logo edges
+        float glowDist = max(minDist, 0.0);
+        float glow = exp(-glowDist * 12.0) * easedFade * 0.5;
+        col += vec3(0.7, 0.85, 1.0) * glow;
+
+        // Specular sweep: diagonal highlight across logo
+        if (logoMask > 0.01) {
+            // Sweep line moves diagonally across logo space
+            float sweepPos = mix(-2.5, 2.5, sweepPhase);
+            float sweepDist = (p.x + p.y) * 0.707 - sweepPos;
+            float sweep = exp(-sweepDist * sweepDist * 40.0);
+
+            // Iridescent tint at sweep edges (cosine palette)
+            float t = sweepDist * 2.0 + 0.5;
+            vec3 iridescent = 0.5 + 0.5 * cos(6.283 * (t + vec3(0.0, 0.33, 0.67)));
+
+            // Blend white core with rainbow edges
+            vec3 sweepCol = mix(vec3(1.0), iridescent, 0.3);
+            col += sweepCol * sweep * sweepIntensity * logoMask * 0.8;
+        }
     }
 
     fragColor = vec4(col, 1.0);

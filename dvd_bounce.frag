@@ -11,6 +11,9 @@ uniform vec2 u_resolution;
 #define iTime u_time
 #define iResolution vec3(u_resolution, 1.0)
 
+// Uncomment for permanent glossy mode:
+// #define GLOSSY_ALWAYS
+
 #include "dvd_bounce.glsl"
 
 void main() {
