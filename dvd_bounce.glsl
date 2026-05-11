@@ -16,6 +16,29 @@ mat2 rot(float a) {
     return mat2(c, -s, s, c);
 }
 
+float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+vec3 hsvToRgb(float h, float s, float v) {
+    vec3 c = clamp(abs(mod(h * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+    return v * mix(vec3(1.0), c, s);
+}
+
+vec2 bezier(float t, vec2 p0, vec2 p1, vec2 p2) {
+    float u = 1.0 - t;
+    return u * u * p0 + 2.0 * u * t * p1 + t * t * p2;
+}
+
 // ============================================================
 // NixOS Flake Logo SDF
 // ============================================================
@@ -54,6 +77,116 @@ float nixArm(vec2 p, int idx) {
     float angle = float(idx) * 3.14159265 / 3.0;
     return nixLambda(rot(angle) * p);
 }
+
+// ============================================================
+// Fireworks effect (opt-in via FIREWORKS_ENABLED)
+// ============================================================
+
+#ifdef FIREWORKS_ENABLED
+#define FW_NUM_ROCKETS   4
+#define FW_TOTAL_TIME    4.5
+#define FW_LAUNCH_TIME   1.2
+#define FW_EXPLODE_TIME  2.0
+#define FW_STAGGER       0.35
+#define FW_NUM_PARTICLES 24
+
+vec3 fireworks(vec2 coords, float aspect, float cornerAge, float cornerSeed) {
+    if (cornerAge > FW_TOTAL_TIME || cornerAge > 998.0) return vec3(0.0);
+
+    vec3 col = vec3(0.0);
+
+    for (int i = 0; i < FW_NUM_ROCKETS; i++) {
+        float rSeed = cornerSeed + float(i) * 7.13;
+        float localTime = cornerAge - float(i) * FW_STAGGER;
+        if (localTime < 0.0) continue;
+        if (localTime > FW_LAUNCH_TIME + FW_EXPLODE_TIME) continue;
+
+        // Per-rocket random parameters
+        float launchX  = mix(0.15 * aspect, 0.85 * aspect, hash11(rSeed));
+        float apexY    = mix(0.55, 0.85, hash11(rSeed + 1.0));
+        float curveDir = (hash11(rSeed + 2.0) - 0.5) * 0.16 * aspect;
+        float hue      = hash11(rSeed + 3.0);
+
+        // Bezier control points: bottom → curved midpoint → apex
+        vec2 p0 = vec2(launchX, 0.0);
+        vec2 p1 = vec2(launchX + curveDir, apexY * 0.5);
+        vec2 p2 = vec2(launchX + curveDir * 0.3, apexY);
+
+        // --- Launch phase ---
+        if (localTime < FW_LAUNCH_TIME) {
+            float rocketT = localTime / FW_LAUNCH_TIME;
+            vec2 headPos = bezier(rocketT, p0, p1, p2);
+
+            // Early-out: skip trail if pixel is far from the rocket path
+            float headDist2 = dot(coords - headPos, coords - headPos);
+            if (headDist2 < 0.25) {
+                // Trail: 8 sample points along the curve behind the head
+                float trailLen = 0.3;
+                for (int s = 0; s < 8; s++) {
+                    float st = rocketT - trailLen * float(s) / 7.0;
+                    if (st < 0.0) break;
+                    vec2 trailPt = bezier(st, p0, p1, p2);
+                    float d = length(coords - trailPt);
+                    float fade = 1.0 - float(s) / 7.0;
+                    float width = mix(0.004, 0.002, float(s) / 7.0);
+                    vec3 trailCol = mix(
+                        vec3(1.0, 0.95, 0.8),
+                        vec3(1.0, 0.6, 0.2),
+                        float(s) / 7.0
+                    );
+                    col += trailCol * fade * smoothstep(width, 0.0, d) * 0.5;
+                }
+            }
+
+            // Bright rocket head (use squared distance, no sqrt needed)
+            col += vec3(1.0, 0.95, 0.85) * exp(-headDist2 * 8000.0);
+        }
+
+        // --- Explosion phase ---
+        float explodeT = localTime - FW_LAUNCH_TIME;
+        if (explodeT > 0.0 && explodeT < FW_EXPLODE_TIME) {
+            vec2 apexPos = p2;
+
+            // Early-out: max particle travel distance ~0.5, skip if too far
+            float apexDist2 = dot(coords - apexPos, coords - apexPos);
+            if (apexDist2 > 1.0) continue;
+
+            float explodeFade = 1.0 - explodeT / FW_EXPLODE_TIME;
+            explodeFade *= explodeFade; // quadratic: bright burst, long tail
+
+            // Precompute rocket base color (avoid hsvToRgb per particle)
+            vec3 baseCol = hsvToRgb(hue, 0.7, 1.0);
+
+            for (int j = 0; j < FW_NUM_PARTICLES; j++) {
+                float pSeed = rSeed + float(j) * 3.17;
+
+                // Hash-based unit direction (avoids cos/sin)
+                float h1 = hash21(vec2(pSeed, 0.0));
+                float h2 = hash21(vec2(pSeed, 1.0));
+                vec2 dir = normalize(vec2(h1 - 0.5, h2 - 0.5));
+                float spd = mix(0.15, 0.40, h2);
+
+                vec2 vel = dir * spd;
+                vec2 particlePos = apexPos + vel * explodeT
+                                   + vec2(0.0, -0.125 * explodeT * explodeT);
+
+                // Squared distance (no sqrt needed for Gaussian falloff)
+                vec2 delta = coords - particlePos;
+                float d2 = dot(delta, delta);
+                if (d2 > 0.003) continue; // early-out: beyond visible radius
+                float spark = exp(-d2 * 15000.0) * explodeFade;
+
+                // Slight color variation per particle via mix
+                float hueShift = (hash21(vec2(pSeed, 2.0)) - 0.5) * 0.3;
+                vec3 sparkCol = baseCol + hueShift * vec3(-0.2, 0.1, 0.3);
+                col += sparkCol * spark;
+            }
+        }
+    }
+
+    return col;
+}
+#endif
 
 // ============================================================
 // DVD Bounce
@@ -121,6 +254,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     // corner hit.
 
     float cornerAge = 999.0;
+    float cornerSeed = 0.0;
 
     // How many bounces to check per axis (covers GLOSSY_DURATION window)
     // X-bounces per second: speed.x / rangeX, so in 30s: ~30 * speed.x / rangeX
@@ -138,8 +272,11 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         float tYatX = iTimeAtX * speed.y / rangeY + seedY;
         float pyAtX = abs(mod(tYatX, 2.0) - 1.0);
         if (min(pyAtX, 1.0 - pyAtX) < CORNER_EPSILON) {
-            cornerAge = min(cornerAge, age);
-            break; // most recent match found
+            if (age < cornerAge) {
+                cornerAge = age;
+                cornerSeed = intX * 3.7 + 1.0;
+            }
+            break;
         }
     }
 
@@ -153,7 +290,10 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         float tXatY = iTimeAtY * speed.x / rangeX + seedX;
         float pxAtY = abs(mod(tXatY, 2.0) - 1.0);
         if (min(pxAtY, 1.0 - pxAtY) < CORNER_EPSILON) {
-            cornerAge = min(cornerAge, age);
+            if (age < cornerAge) {
+                cornerAge = age;
+                cornerSeed = intY * 5.3 + 2.0;
+            }
             break;
         }
     }
@@ -247,6 +387,10 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
             col += sweepCol * sweep * sweepIntensity * logoMask * 0.8;
         }
     }
+
+#ifdef FIREWORKS_ENABLED
+    col += fireworks(coords, aspect, cornerAge, cornerSeed);
+#endif
 
     fragColor = vec4(col, 1.0);
 }
